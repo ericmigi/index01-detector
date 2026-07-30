@@ -1,7 +1,9 @@
+import AppKit
 import ApplicationServices
 import CoreBluetooth
 import CoreGraphics
 import Foundation
+import ServiceManagement
 
 // Index 01 (ring) advertisement payload — layout from HaversineAdvertisement.c
 // (see pebble_ai_firmware_context.md §9):
@@ -43,54 +45,80 @@ struct RingAdvertisement {
     }
 }
 
-func setFnKey(down: Bool) {
+struct Trigger {
+    let title: String
+    let keyCode: CGKeyCode
+    let isFn: Bool
+}
+
+let triggers = [
+    Trigger(title: "fn 🌐", keyCode: 63, isFn: true),
+    Trigger(title: "F13", keyCode: 105, isFn: false),
+    Trigger(title: "F14", keyCode: 107, isFn: false),
+    Trigger(title: "F15", keyCode: 113, isFn: false),
+]
+
+var currentTrigger: Trigger {
+    let saved = UserDefaults.standard.string(forKey: "triggerKey")
+    return triggers.first { $0.title == saved } ?? triggers[0]
+}
+
+func sendTrigger(down: Bool) {
+    let t = currentTrigger
     let src = CGEventSource(stateID: .hidSystemState)
-    guard let ev = CGEvent(keyboardEventSource: src, virtualKey: 63, keyDown: down) else { return }
-    ev.flags = down ? .maskSecondaryFn : []
+    guard let ev = CGEvent(keyboardEventSource: src, virtualKey: t.keyCode, keyDown: down) else { return }
+    if t.isFn { ev.flags = down ? .maskSecondaryFn : [] }
     ev.post(tap: .cghidEventTap)
 }
 
 final class Scanner: NSObject, CBCentralManagerDelegate {
     private var central: CBCentralManager!
-    private var fnHeld = false
+    private var held = false
     private var lastRecordingSeen = Date.distantPast
+    var onStatus: ((String) -> Void)?
+    var onHold: ((Bool) -> Void)?
     private let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss.SSS"
         return f
     }()
 
+    var bluetoothOK: Bool { central?.state == .poweredOn }
+
     func start() {
         central = CBCentralManager(delegate: self, queue: nil)
-        // Stuck-fn failsafe: ring can vanish mid-hold (out of range / phone connects).
+        // Stuck-key failsafe: ring can vanish mid-hold (out of range / phone connects).
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard let self, self.fnHeld,
+            guard let self, self.held,
                   Date().timeIntervalSince(self.lastRecordingSeen) > 2.0 else { return }
-            self.updateFn(recording: false, reason: "timeout, no RECORDING adv for 2s")
+            self.updateHold(recording: false, reason: "timeout, no RECORDING adv for 2s")
         }
     }
 
-    private func updateFn(recording: Bool, reason: String) {
+    private func updateHold(recording: Bool, reason: String) {
         if recording { lastRecordingSeen = Date() }
-        guard recording != fnHeld else { return }
-        fnHeld = recording
-        setFnKey(down: recording)
-        print(">>> FN \(recording ? "DOWN" : "UP") (\(reason))")
+        guard recording != held else { return }
+        held = recording
+        sendTrigger(down: recording)
+        onHold?(recording)
+        print(">>> \(currentTrigger.title) \(recording ? "DOWN" : "UP") (\(reason))")
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {
         case .poweredOn:
-            print("Bluetooth on — scanning for Index 01 advertisements (ctrl-c to quit)...")
+            print("Bluetooth on — scanning for Index 01 advertisements...")
+            onStatus?("Scanning…")
             central.scanForPeripherals(
                 withServices: [ringServiceUUID],
                 options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
             )
         case .unauthorized:
-            print("Bluetooth permission denied. Grant it in System Settings > Privacy & Security > Bluetooth.")
-            exit(1)
+            print("Bluetooth permission denied.")
+            onStatus?("Bluetooth permission denied")
         case .poweredOff:
             print("Bluetooth is off.")
+            onStatus?("Bluetooth off")
         default:
             break
         }
@@ -116,14 +144,108 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
         print("[\(ts)] \(id) \(name) rssi=\(RSSI) fw=\(adv.firmwareImage) " +
               "fingerprint=0x\(String(format: "%08X", adv.fingerprint)) " +
               "collections=\(adv.collectionCount) flags=[\(adv.flagNames)] raw=\(hex)")
-        updateFn(recording: adv.flags & 0x20 != 0, reason: "adv from \(name)")
+        onStatus?("\(name)  \(RSSI) dBm  recordings: \(adv.collectionCount)")
+        updateHold(recording: adv.flags & 0x20 != 0, reason: "adv from \(name)")
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var statusItem: NSStatusItem!
+    private let scanner = Scanner()
+    private let statusMenuItem = NSMenuItem(title: "No ring seen yet", action: nil, keyEquivalent: "")
+    private let bluetoothItem = NSMenuItem(title: "Bluetooth", action: #selector(fixBluetooth), keyEquivalent: "")
+    private let accessibilityItem = NSMenuItem(title: "Accessibility", action: #selector(fixAccessibility), keyEquivalent: "")
+    private let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        setIcon(held: false)
+
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.addItem(statusMenuItem)
+        menu.addItem(.separator())
+        menu.addItem(bluetoothItem)
+        menu.addItem(accessibilityItem)
+        menu.addItem(.separator())
+
+        let triggerMenu = NSMenu()
+        for t in triggers {
+            let item = NSMenuItem(title: t.title, action: #selector(pickTrigger(_:)), keyEquivalent: "")
+            item.target = self
+            triggerMenu.addItem(item)
+        }
+        let triggerRoot = NSMenuItem(title: "Trigger Key", action: nil, keyEquivalent: "")
+        menu.setSubmenu(triggerMenu, for: triggerRoot)
+        menu.addItem(triggerRoot)
+
+        menu.addItem(loginItem)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        for item in [bluetoothItem, accessibilityItem, loginItem] { item.target = self }
+        statusItem.menu = menu
+
+        scanner.onStatus = { [weak self] s in self?.statusMenuItem.title = s }
+        scanner.onHold = { [weak self] held in self?.setIcon(held: held) }
+        scanner.start()
+
+        if !AXIsProcessTrusted() {
+            AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
+        }
+    }
+
+    private func setIcon(held: Bool) {
+        let img = NSImage(systemSymbolName: held ? "record.circle.fill" : "record.circle",
+                          accessibilityDescription: "Index 01 detector")
+        img?.isTemplate = true
+        statusItem.button?.image = img
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        let axOK = AXIsProcessTrusted()
+        let btAuth = CBManager.authorization == .allowedAlways
+        bluetoothItem.title = "Bluetooth: \(btAuth ? (scanner.bluetoothOK ? "✓" : "authorized, radio off") : "✗ — click to fix")"
+        accessibilityItem.title = "Accessibility: \(axOK ? "✓" : "✗ — click to fix")"
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        if let sub = menu.item(withTitle: "Trigger Key")?.submenu {
+            for item in sub.items { item.state = item.title == currentTrigger.title ? .on : .off }
+        }
+    }
+
+    @objc private func pickTrigger(_ sender: NSMenuItem) {
+        UserDefaults.standard.set(sender.title, forKey: "triggerKey")
+        print("Trigger key set to \(sender.title)")
+    }
+
+    @objc private func toggleLogin() {
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            print("Login item change failed: \(error)")
+        }
+    }
+
+    @objc private func fixBluetooth() {
+        open(pane: "Privacy_Bluetooth")
+    }
+
+    @objc private func fixAccessibility() {
+        AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
+        open(pane: "Privacy_Accessibility")
+    }
+
+    private func open(pane: String) {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!)
     }
 }
 
 setvbuf(stdout, nil, _IONBF, 0)
-if !AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary) {
-    print("No Accessibility permission — fn keypress won't work. Grant in System Settings > Privacy & Security > Accessibility.")
-}
-let scanner = Scanner()
-scanner.start()
-RunLoop.main.run()
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()

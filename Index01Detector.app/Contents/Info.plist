@@ -10,6 +10,8 @@
 	<string>index01-detector</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
+	<key>LSUIElement</key>
+	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Scans for Index 01 advertising packets.</string>
 </dict>
