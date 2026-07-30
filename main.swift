@@ -5,8 +5,7 @@ import CoreGraphics
 import Foundation
 import ServiceManagement
 
-// Index 01 (ring) advertisement payload — layout from HaversineAdvertisement.c
-// (see pebble_ai_firmware_context.md §9):
+// Index 01 (ring) advertisement payload:
 //   bytes 0-3  cacheableStateFingerprint (uint32 LE)
 //   byte  4    truncatedCollectionCount
 //   byte  5    flags
