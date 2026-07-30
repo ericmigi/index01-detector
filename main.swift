@@ -195,10 +195,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func setIcon(held: Bool) {
-        let img = NSImage(systemSymbolName: held ? "record.circle.fill" : "record.circle",
-                          accessibilityDescription: "Index 01 detector")
-        img?.isTemplate = true
-        statusItem.button?.image = img
+        if let img = NSImage(systemSymbolName: held ? "record.circle.fill" : "record.circle",
+                             accessibilityDescription: "Index 01 detector") {
+            img.isTemplate = true
+            statusItem.button?.image = img
+            statusItem.button?.title = ""
+        } else {
+            statusItem.button?.image = nil
+            statusItem.button?.title = held ? "●" : "◉"
+        }
+        print("status item set, button=\(statusItem.button != nil), visible=\(statusItem.isVisible)")
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {

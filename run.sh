@@ -4,7 +4,7 @@
 cd "$(dirname "$0")"
 mkdir -p Index01Detector.app/Contents/MacOS
 swiftc -O main.swift -o Index01Detector.app/Contents/MacOS/index01-detector || exit 1
-codesign --force --sign - Index01Detector.app
+codesign --force --sign "Apple Development: Eric Migicovsky (53FFXK4V9Z)" Index01Detector.app
 pkill -x index01-detector 2>/dev/null
 log=$(mktemp /tmp/index01-detector.XXXXXX.log)
 trap 'pkill -x index01-detector 2>/dev/null; rm -f "$log"' EXIT INT TERM
