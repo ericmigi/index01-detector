@@ -1,4 +1,6 @@
+import ApplicationServices
 import CoreBluetooth
+import CoreGraphics
 import Foundation
 
 // Index 01 (ring) advertisement payload — layout from HaversineAdvertisement.c
@@ -41,8 +43,17 @@ struct RingAdvertisement {
     }
 }
 
+func setFnKey(down: Bool) {
+    let src = CGEventSource(stateID: .hidSystemState)
+    guard let ev = CGEvent(keyboardEventSource: src, virtualKey: 63, keyDown: down) else { return }
+    ev.flags = down ? .maskSecondaryFn : []
+    ev.post(tap: .cghidEventTap)
+}
+
 final class Scanner: NSObject, CBCentralManagerDelegate {
     private var central: CBCentralManager!
+    private var fnHeld = false
+    private var lastRecordingSeen = Date.distantPast
     private let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss.SSS"
@@ -51,6 +62,20 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
 
     func start() {
         central = CBCentralManager(delegate: self, queue: nil)
+        // Stuck-fn failsafe: ring can vanish mid-hold (out of range / phone connects).
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self, self.fnHeld,
+                  Date().timeIntervalSince(self.lastRecordingSeen) > 2.0 else { return }
+            self.updateFn(recording: false, reason: "timeout, no RECORDING adv for 2s")
+        }
+    }
+
+    private func updateFn(recording: Bool, reason: String) {
+        if recording { lastRecordingSeen = Date() }
+        guard recording != fnHeld else { return }
+        fnHeld = recording
+        setFnKey(down: recording)
+        print(">>> FN \(recording ? "DOWN" : "UP") (\(reason))")
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -78,7 +103,8 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
         rssi RSSI: NSNumber
     ) {
         let ts = timeFormatter.string(from: Date())
-        let name = peripheral.name ?? advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? "?"
+        let rawName = peripheral.name ?? advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? "?"
+        let name = String(rawName.unicodeScalars.filter { !$0.properties.isDefaultIgnorableCodePoint && $0.value >= 0x20 })
         let id = peripheral.identifier.uuidString.prefix(8)
 
         guard let mfg = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
@@ -90,10 +116,14 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
         print("[\(ts)] \(id) \(name) rssi=\(RSSI) fw=\(adv.firmwareImage) " +
               "fingerprint=0x\(String(format: "%08X", adv.fingerprint)) " +
               "collections=\(adv.collectionCount) flags=[\(adv.flagNames)] raw=\(hex)")
+        updateFn(recording: adv.flags & 0x20 != 0, reason: "adv from \(name)")
     }
 }
 
 setvbuf(stdout, nil, _IONBF, 0)
+if !AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary) {
+    print("No Accessibility permission — fn keypress won't work. Grant in System Settings > Privacy & Security > Accessibility.")
+}
 let scanner = Scanner()
 scanner.start()
 RunLoop.main.run()
