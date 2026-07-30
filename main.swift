@@ -48,26 +48,45 @@ struct RingAdvertisement {
 struct Trigger {
     let title: String
     let keyCode: CGKeyCode
-    let isFn: Bool
+    let isModifier: Bool
 }
 
-let triggers = [
-    Trigger(title: "fn 🌐", keyCode: 63, isFn: true),
-    Trigger(title: "F13", keyCode: 105, isFn: false),
-    Trigger(title: "F14", keyCode: 107, isFn: false),
-    Trigger(title: "F15", keyCode: 113, isFn: false),
+let modifierFlagMap: [CGKeyCode: CGEventFlags] = [
+    54: .maskCommand, 55: .maskCommand,
+    56: .maskShift, 60: .maskShift,
+    58: .maskAlternate, 61: .maskAlternate,
+    59: .maskControl, 62: .maskControl,
+    63: .maskSecondaryFn,
 ]
+
+let presetTriggers = [
+    Trigger(title: "fn 🌐", keyCode: 63, isModifier: true),
+    Trigger(title: "F13", keyCode: 105, isModifier: false),
+    Trigger(title: "F14", keyCode: 107, isModifier: false),
+    Trigger(title: "F15", keyCode: 113, isModifier: false),
+]
+
+var customTrigger: Trigger? {
+    let d = UserDefaults.standard
+    guard let label = d.string(forKey: "customKeyLabel") else { return nil }
+    return Trigger(title: "Custom: \(label)",
+                   keyCode: CGKeyCode(d.integer(forKey: "customKeyCode")),
+                   isModifier: d.bool(forKey: "customKeyIsModifier"))
+}
 
 var currentTrigger: Trigger {
     let saved = UserDefaults.standard.string(forKey: "triggerKey")
-    return triggers.first { $0.title == saved } ?? triggers[0]
+    if saved == "custom", let c = customTrigger { return c }
+    return presetTriggers.first { $0.title == saved } ?? presetTriggers[0]
 }
 
 func sendTrigger(down: Bool) {
     let t = currentTrigger
     let src = CGEventSource(stateID: .hidSystemState)
     guard let ev = CGEvent(keyboardEventSource: src, virtualKey: t.keyCode, keyDown: down) else { return }
-    if t.isFn { ev.flags = down ? .maskSecondaryFn : [] }
+    if t.isModifier, let flag = modifierFlagMap[t.keyCode] {
+        ev.flags = down ? flag : []
+    }
     ev.post(tap: .cghidEventTap)
 }
 
@@ -128,16 +147,24 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
     private func handleAdv(recording: Bool, name: String) {
         let now = Date()
         if !recording { holdArmed = true }
-        if recording && !lastRecFlag {
-            edgeTimes.append(now)
-            edgeTimes.removeAll { now.timeIntervalSince($0) > 2.5 }
-            if edgeTimes.count >= 2 && now.timeIntervalSince(lastLatchToggle) > 2.5 {
-                latched.toggle()
+        if recording && !lastRecFlag && now.timeIntervalSince(lastLatchToggle) > 2.5 {
+            if latched {
+                latched = false
                 lastLatchToggle = now
                 edgeTimes.removeAll()
-                if !latched { holdArmed = false }
-                onLatch?(latched)
-                print(">>> LATCH \(latched ? "ON" : "OFF") (double-click)")
+                holdArmed = false
+                onLatch?(false)
+                print(">>> LATCH OFF (click)")
+            } else {
+                edgeTimes.append(now)
+                edgeTimes.removeAll { now.timeIntervalSince($0) > 2.5 }
+                if edgeTimes.count >= 2 {
+                    latched = true
+                    lastLatchToggle = now
+                    edgeTimes.removeAll()
+                    onLatch?(true)
+                    print(">>> LATCH ON (double-click)")
+                }
             }
         }
         lastRecFlag = recording
@@ -199,7 +226,41 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
     }
 }
 
+final class KeyCaptureView: NSView {
+    var onCapture: ((CGKeyCode, Bool, String) -> Void)?
+    var onCancel: (() -> Void)?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { onCancel?(); return }
+        let label = fKeyNames[event.keyCode]
+            ?? event.charactersIgnoringModifiers?.uppercased()
+            ?? "key \(event.keyCode)"
+        onCapture?(CGKeyCode(event.keyCode), false, label)
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        let code = CGKeyCode(event.keyCode)
+        guard modifierFlagMap[code] != nil else { return }
+        // Only capture on press: the relevant device-independent flag must be set.
+        guard !event.modifierFlags.intersection([.command, .shift, .option, .control, .function]).isEmpty else { return }
+        onCapture?(code, true, modifierNames[code] ?? "mod \(code)")
+    }
+
+    private let fKeyNames: [UInt16: String] = [
+        122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6", 98: "F7",
+        100: "F8", 101: "F9", 109: "F10", 103: "F11", 111: "F12", 105: "F13",
+        107: "F14", 113: "F15", 106: "F16", 64: "F17", 79: "F18", 80: "F19",
+    ]
+    private let modifierNames: [CGKeyCode: String] = [
+        54: "Right ⌘", 55: "⌘", 56: "⇧", 58: "⌥", 59: "⌃",
+        60: "Right ⇧", 61: "Right ⌥", 62: "Right ⌃", 63: "fn 🌐",
+    ]
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var captureWindow: NSWindow?
     private var statusItem: NSStatusItem!
     private let scanner = Scanner()
     private let statusMenuItem = NSMenuItem(title: "No ring seen yet", action: nil, keyEquivalent: "")
@@ -220,11 +281,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         let triggerMenu = NSMenu()
-        for t in triggers {
+        for t in presetTriggers {
             let item = NSMenuItem(title: t.title, action: #selector(pickTrigger(_:)), keyEquivalent: "")
             item.target = self
             triggerMenu.addItem(item)
         }
+        triggerMenu.addItem(.separator())
+        let customItem = NSMenuItem(title: "Custom", action: #selector(pickCustom), keyEquivalent: "")
+        customItem.target = self
+        customItem.tag = 99
+        triggerMenu.addItem(customItem)
+        let recordItem = NSMenuItem(title: "Record Custom Key…", action: #selector(recordCustomKey), keyEquivalent: "")
+        recordItem.target = self
+        triggerMenu.addItem(recordItem)
         let triggerRoot = NSMenuItem(title: "Trigger Key", action: nil, keyEquivalent: "")
         menu.setSubmenu(triggerMenu, for: triggerRoot)
         menu.addItem(triggerRoot)
@@ -232,6 +301,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(loginItem)
         let releaseItem = NSMenuItem(title: "Release Trigger Key", action: #selector(forceRelease), keyEquivalent: "")
         menu.addItem(releaseItem)
+        let helpItem = NSMenuItem(title: "How to Use…", action: #selector(showHelp), keyEquivalent: "")
+        helpItem.target = self
+        menu.addItem(helpItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         for item in [bluetoothItem, accessibilityItem, loginItem, releaseItem] { item.target = self }
@@ -275,6 +347,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scanner.forceRelease()
     }
 
+    @objc private func showHelp() {
+        let alert = NSAlert()
+        alert.messageText = "Index 01 Detector"
+        alert.informativeText = """
+        Turns your Index 01 ring button into a dictation key for Wispr Flow (or anything with a push-to-talk hotkey).
+
+        RING GESTURES
+        •  Hold — push-to-talk: the trigger key is held down while you hold the ring button, released when you let go.
+        •  Double-click (click, short pause, click) — latch: the trigger key stays held hands-free. Icon shows 🔒.
+        •  Any single press while latched — releases the latch.
+
+        MENU BAR ICON
+        ◎  idle    ●  key held    🔒  latched
+
+        SETUP
+        •  Trigger Key: pick fn/F13–F15 or “Record Custom Key…” to match your Wispr Flow hotkey.
+        •  Set Wispr Flow to push-to-talk on that same key.
+        •  Needs Bluetooth + Accessibility permissions (status shown in menu, click to fix).
+
+        NOTES
+        •  Only works while the ring is NOT connected to the phone app (it stops advertising when connected).
+        •  “Release Trigger Key” is the escape hatch if the key ever gets stuck.
+        •  Detection is BLE-based: expect ~½–1 s of latency, occasionally more at long range.
+        """
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         let axOK = AXIsProcessTrusted()
         let btAuth = CBManager.authorization == .allowedAlways
@@ -282,8 +383,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         accessibilityItem.title = "Accessibility: \(axOK ? "✓" : "✗ — click to fix")"
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         if let sub = menu.item(withTitle: "Trigger Key")?.submenu {
-            for item in sub.items { item.state = item.title == currentTrigger.title ? .on : .off }
+            let current = currentTrigger.title
+            for item in sub.items {
+                if item.tag == 99 {
+                    item.title = customTrigger?.title ?? "Custom (none recorded)"
+                    item.isEnabled = customTrigger != nil
+                    item.state = customTrigger?.title == current ? .on : .off
+                } else {
+                    item.state = item.title == current ? .on : .off
+                }
+            }
         }
+    }
+
+    @objc private func pickCustom() {
+        guard customTrigger != nil else { return }
+        UserDefaults.standard.set("custom", forKey: "triggerKey")
+        print("Trigger key set to \(currentTrigger.title)")
+    }
+
+    @objc private func recordCustomKey() {
+        let view = KeyCaptureView(frame: NSRect(x: 0, y: 0, width: 340, height: 90))
+        let win = NSWindow(contentRect: view.frame, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        win.title = "Press the trigger key (esc to cancel)"
+        win.contentView = view
+        win.level = .floating
+        win.center()
+        win.isReleasedWhenClosed = false
+        let done: () -> Void = { [weak self] in
+            self?.captureWindow?.close()
+            self?.captureWindow = nil
+        }
+        view.onCapture = { code, isModifier, label in
+            let d = UserDefaults.standard
+            d.set(Int(code), forKey: "customKeyCode")
+            d.set(isModifier, forKey: "customKeyIsModifier")
+            d.set(label, forKey: "customKeyLabel")
+            d.set("custom", forKey: "triggerKey")
+            print("Recorded custom trigger key: \(label) (code \(code), modifier=\(isModifier))")
+            done()
+        }
+        view.onCancel = done
+        captureWindow = win
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+        win.makeFirstResponder(view)
     }
 
     @objc private func pickTrigger(_ sender: NSMenuItem) {
