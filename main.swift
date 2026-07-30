@@ -75,8 +75,14 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
     private var central: CBCentralManager!
     private var held = false
     private var lastRecordingSeen = Date.distantPast
+    private var latched = false
+    private var lastRecFlag = false
+    private var edgeTimes: [Date] = []
+    private var lastLatchToggle = Date.distantPast
+    private var holdArmed = true
     var onStatus: ((String) -> Void)?
     var onHold: ((Bool) -> Void)?
+    var onLatch: ((Bool) -> Void)?
     private let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss.SSS"
@@ -87,12 +93,56 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
 
     func start() {
         central = CBCentralManager(delegate: self, queue: nil)
+        // macOS throttles long-running scans; periodic restart keeps the duty cycle fresh.
+        Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            guard let self, self.central.state == .poweredOn, !self.held else { return }
+            self.central.stopScan()
+            self.central.scanForPeripherals(
+                withServices: [ringServiceUUID],
+                options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+            )
+        }
         // Stuck-key failsafe: ring can vanish mid-hold (out of range / phone connects).
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard let self, self.held,
+            guard let self, self.held, !self.latched,
                   Date().timeIntervalSince(self.lastRecordingSeen) > 2.0 else { return }
             self.updateHold(recording: false, reason: "timeout, no RECORDING adv for 2s")
         }
+    }
+
+    func forceRelease() {
+        latched = false
+        holdArmed = false
+        updateHold(recording: false, reason: "forced release from menu")
+        onLatch?(false)
+    }
+
+    // Latch toggle = two recording-start edges within 2.5s ("click, beat, click").
+    // Collection count is unusable as a click signal: a plain hold increments it
+    // every ~1s as audio splits into 4KB chunks. A hold can never produce two
+    // start edges, so this cannot false-trigger on push-to-talk. The gap between
+    // clicks must be long enough (~0.5s) for a flag-off adv to be observed — the
+    // ring fast-advertises for 3s after release, so that's reliable.
+    // holdArmed: after unlatching, push-to-talk stays disarmed until a flag-off
+    // adv is seen, because macOS can serve a stale pinned-RECORDING payload.
+    private func handleAdv(recording: Bool, name: String) {
+        let now = Date()
+        if !recording { holdArmed = true }
+        if recording && !lastRecFlag {
+            edgeTimes.append(now)
+            edgeTimes.removeAll { now.timeIntervalSince($0) > 2.5 }
+            if edgeTimes.count >= 2 && now.timeIntervalSince(lastLatchToggle) > 2.5 {
+                latched.toggle()
+                lastLatchToggle = now
+                edgeTimes.removeAll()
+                if !latched { holdArmed = false }
+                onLatch?(latched)
+                print(">>> LATCH \(latched ? "ON" : "OFF") (double-click)")
+            }
+        }
+        lastRecFlag = recording
+        updateHold(recording: latched || (recording && holdArmed),
+                   reason: latched ? "latched" : "adv from \(name)")
     }
 
     private func updateHold(recording: Bool, reason: String) {
@@ -145,7 +195,7 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
               "fingerprint=0x\(String(format: "%08X", adv.fingerprint)) " +
               "collections=\(adv.collectionCount) flags=[\(adv.flagNames)] raw=\(hex)")
         onStatus?("\(name)  \(RSSI) dBm  recordings: \(adv.collectionCount)")
-        updateHold(recording: adv.flags & 0x20 != 0, reason: "adv from \(name)")
+        handleAdv(recording: adv.flags & 0x20 != 0, name: name)
     }
 }
 
@@ -159,7 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        setIcon(held: false)
+        setIcon()
 
         let menu = NSMenu()
         menu.delegate = self
@@ -180,13 +230,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(triggerRoot)
 
         menu.addItem(loginItem)
+        let releaseItem = NSMenuItem(title: "Release Trigger Key", action: #selector(forceRelease), keyEquivalent: "")
+        menu.addItem(releaseItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        for item in [bluetoothItem, accessibilityItem, loginItem] { item.target = self }
+        for item in [bluetoothItem, accessibilityItem, loginItem, releaseItem] { item.target = self }
         statusItem.menu = menu
 
-        scanner.onStatus = { [weak self] s in self?.statusMenuItem.title = s }
-        scanner.onHold = { [weak self] held in self?.setIcon(held: held) }
+        scanner.onStatus = { [weak self] s in
+            guard let self else { return }
+            self.statusMenuItem.title = self.isLatched ? "LATCHED — double-click ring to release" : s
+        }
+        scanner.onHold = { [weak self] held in
+            self?.isHeld = held
+            self?.setIcon()
+        }
+        scanner.onLatch = { [weak self] latched in
+            self?.isLatched = latched
+            self?.setIcon()
+        }
         scanner.start()
 
         if !AXIsProcessTrusted() {
@@ -194,17 +256,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func setIcon(held: Bool) {
-        if let img = NSImage(systemSymbolName: held ? "record.circle.fill" : "record.circle",
-                             accessibilityDescription: "Index 01 detector") {
+    private var isHeld = false
+    private var isLatched = false
+
+    private func setIcon() {
+        let symbol = isLatched ? "lock.circle.fill" : (isHeld ? "record.circle.fill" : "record.circle")
+        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Index 01 detector") {
             img.isTemplate = true
             statusItem.button?.image = img
             statusItem.button?.title = ""
         } else {
             statusItem.button?.image = nil
-            statusItem.button?.title = held ? "●" : "◉"
+            statusItem.button?.title = isLatched ? "🔒" : (isHeld ? "●" : "◉")
         }
-        print("status item set, button=\(statusItem.button != nil), visible=\(statusItem.isVisible)")
+    }
+
+    @objc private func forceRelease() {
+        scanner.forceRelease()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
