@@ -85,6 +85,11 @@ func sendTrigger(down: Bool) {
     guard let ev = CGEvent(keyboardEventSource: src, virtualKey: t.keyCode, keyDown: down) else { return }
     if t.isModifier, let flag = modifierFlagMap[t.keyCode] {
         ev.flags = down ? flag : []
+    } else {
+        // A new event inherits whatever modifiers the system currently reports as held.
+        // If another app has left one set (e.g. Cmd after a synthetic paste), the
+        // trigger would arrive as Cmd+F13 and no hotkey would match. Send it bare.
+        ev.flags = []
     }
     ev.post(tap: .cghidEventTap)
 }
