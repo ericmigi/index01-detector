@@ -98,6 +98,10 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
     private var edgeTimes: [Date] = []
     private var lastLatchToggle = Date.distantPast
     private var holdArmed = true
+    // Tap-to-toggle mode state
+    private var lastCount: UInt8?
+    private var lastTap = Date.distantPast
+    var tapMode: Bool { UserDefaults.standard.bool(forKey: "tapToggle") }
     var onStatus: ((String) -> Void)?
     var onHold: ((Bool) -> Void)?
     var onLatch: ((Bool) -> Void)?
@@ -171,6 +175,37 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
                    reason: latched ? "latched" : "adv from \(name)")
     }
 
+    // Tap-to-toggle: a ring tap sends ONE short trigger keypress (for apps whose
+    // hotkey toggles recording on keydown, e.g. Superwhisper "Toggle Recording").
+    // The collection count is the only reliable signal: RECORDING adverts are often
+    // not seen at all, and their timing is too loose to measure press length.
+    // The count grows by one per ~4KB audio chunk, so a tap is exactly +1 and a
+    // hold (the ring's own Hold & Talk gesture) is +2 or more and is ignored.
+    // A press is judged once it has ended, i.e. on the first advert without RECORDING.
+    private func handleTap(adv: RingAdvertisement) {
+        let now = Date()
+        guard let base = lastCount else {
+            lastCount = adv.collectionCount       // first advert after launch: baseline only
+            return
+        }
+        if adv.flags & 0x20 != 0 { return }       // press in progress
+        let diff = adv.collectionCount &- base    // UInt8 wraps at 256
+        guard diff != 0 else { return }
+        lastCount = adv.collectionCount
+        guard diff < 32 else { return }           // reset or jump: rebaseline, no tap
+        guard diff == 1 else {
+            print(">>> hold ignored (count +\(diff))")
+            return
+        }
+        guard now.timeIntervalSince(lastTap) > 1.0 else { return }
+        lastTap = now
+        sendTrigger(down: true)
+        onHold?(true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { sendTrigger(down: false) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.onHold?(false) }
+        print(">>> TAP → \(currentTrigger.title) press (count +1)")
+    }
+
     private func updateHold(recording: Bool, reason: String) {
         if recording { lastRecordingSeen = Date() }
         guard recording != held else { return }
@@ -221,7 +256,11 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
               "fingerprint=0x\(String(format: "%08X", adv.fingerprint)) " +
               "collections=\(adv.collectionCount) flags=[\(adv.flagNames)] raw=\(hex)")
         onStatus?("\(name)  \(RSSI) dBm  recordings: \(adv.collectionCount)")
-        handleAdv(recording: adv.flags & 0x20 != 0, name: name)
+        if tapMode {
+            handleTap(adv: adv)
+        } else {
+            handleAdv(recording: adv.flags & 0x20 != 0, name: name)
+        }
     }
 }
 
@@ -266,6 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let bluetoothItem = NSMenuItem(title: "Bluetooth", action: #selector(fixBluetooth), keyEquivalent: "")
     private let accessibilityItem = NSMenuItem(title: "Accessibility", action: #selector(fixAccessibility), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
+    private let tapModeItem = NSMenuItem(title: "Tap-to-Toggle Mode", action: #selector(toggleTapMode), keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -297,6 +337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.setSubmenu(triggerMenu, for: triggerRoot)
         menu.addItem(triggerRoot)
 
+        menu.addItem(tapModeItem)
         menu.addItem(loginItem)
         let releaseItem = NSMenuItem(title: "Release Trigger Key", action: #selector(forceRelease), keyEquivalent: "")
         menu.addItem(releaseItem)
@@ -305,7 +346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(helpItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        for item in [bluetoothItem, accessibilityItem, loginItem, releaseItem] { item.target = self }
+        for item in [bluetoothItem, accessibilityItem, loginItem, releaseItem, tapModeItem] { item.target = self }
         statusItem.menu = menu
 
         scanner.onStatus = { [weak self] s in
@@ -357,6 +398,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         •  Double-click (click, short pause, click) — latch: the trigger key stays held hands-free. Icon shows 🔒.
         •  Any single press while latched — releases the latch.
 
+        TAP-TO-TOGGLE MODE (optional, off by default)
+        •  For apps whose hotkey toggles dictation on a keypress (e.g. Superwhisper “Toggle Recording”).
+        •  A tap sends one short press of the trigger key: tap to start, tap to stop.
+        •  A longer hold is ignored, so the ring’s own Hold & Talk gesture still goes only to the phone.
+        •  Replaces the Hold and Double-click gestures above while it is on.
+
         MENU BAR ICON
         ◎  idle    ●  key held    🔒  latched
 
@@ -366,7 +413,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         •  Needs Bluetooth + Accessibility permissions (status shown in menu, click to fix).
 
         NOTES
-        •  Only works while the ring is NOT connected to the phone app (it stops advertising when connected).
+        •  Hold and Double-click only work while the ring is NOT connected to the phone app (it stops advertising when connected). Tap-to-Toggle also works with the phone connected.
         •  “Release Trigger Key” is the escape hatch if the key ever gets stuck.
         •  Detection is BLE-based: expect ~½–1 s of latency, occasionally more at long range.
         """
@@ -381,6 +428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bluetoothItem.title = "Bluetooth: \(btAuth ? (scanner.bluetoothOK ? "✓" : "authorized, radio off") : "✗ — click to fix")"
         accessibilityItem.title = "Accessibility: \(axOK ? "✓" : "✗ — click to fix")"
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        tapModeItem.state = scanner.tapMode ? .on : .off
         if let sub = menu.item(withTitle: "Trigger Key")?.submenu {
             let current = currentTrigger.title
             for item in sub.items {
@@ -432,6 +480,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func pickTrigger(_ sender: NSMenuItem) {
         UserDefaults.standard.set(sender.title, forKey: "triggerKey")
         print("Trigger key set to \(sender.title)")
+    }
+
+    @objc private func toggleTapMode() {
+        let new = !scanner.tapMode
+        scanner.forceRelease()
+        UserDefaults.standard.set(new, forKey: "tapToggle")
+        print("Tap-to-Toggle mode \(new ? "ON" : "OFF")")
     }
 
     @objc private func toggleLogin() {
