@@ -14,6 +14,20 @@ advertising when connected).
 - **Double-click** (click, short pause, click) — latch: trigger key stays held hands-free (🔒 icon).
 - **Any press while latched** — releases the latch.
 
+## Tap-to-Toggle mode (optional)
+
+For apps whose hotkey toggles dictation on a single keypress rather than hold-to-talk
+(e.g. Superwhisper's "Toggle Recording"). Turn it on from the menu bar; it is off by
+default and replaces the gestures above while on.
+
+- **Tap** — sends one short press of the trigger key. Tap to start, tap to stop.
+- **Hold** — ignored, so the ring's own Hold & Talk gesture still goes only to the phone.
+
+Taps are detected from the advertised collection count rather than the RECORDING flag:
+a tap adds exactly one collection, a hold adds two or more. This also works while the
+ring is connected to the phone app, where RECORDING adverts are often never seen. A hold
+shorter than about a second adds only one collection and is treated as a tap.
+
 ## Build & run
 
 ```sh
@@ -28,7 +42,9 @@ hotkey), toggle Start at Login, and see permission status. "How to Use…" has t
 
 ## Notes
 
-- Detection is BLE-based: ~½–1 s latency, occasionally more at long range.
+- Detection is BLE-based: ~½–1 s latency, occasionally more at long range. In
+  Tap-to-Toggle mode a tap is only acted on once the ring advertises again after the
+  press, which can take a few seconds while it syncs with the phone.
 - The double-click needs a small beat between clicks — that's when the ring broadcasts
   its release.
 - "Release Trigger Key" in the menu is the escape hatch if the key ever sticks.
