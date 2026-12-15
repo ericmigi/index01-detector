@@ -5,8 +5,10 @@ Mac menu bar app that turns the Index 01 ring's button into a push-to-talk key f
 the ring's BLE advertising packets — no pairing, no connection — and mirrors button state
 onto a synthetic keypress.
 
-Only works while the ring is **not connected** to the phone app (the ring stops
-advertising when connected).
+Works while the ring is paired with the phone app. The ring doesn't advertise while
+a Bluetooth link to the phone is open, but the phone only opens one briefly to
+collect a recording. If that happens in the middle of a hold, the trigger key is
+released after 2 s without adverts.
 
 ## Gestures
 
